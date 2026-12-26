@@ -9,7 +9,7 @@ declare(strict_types=1);
  */
 
 define('MC_ROOT', __DIR__);
-define('MC_VERSION', '1.12'); // Increment this for every published update.
+define('MC_VERSION', '1.13'); // Increment this for every published update.
 define('MC_CODEMIRROR_VERSION', '5.65.21'); // Embedded core, CSS, modes and addons; see the asset manifest below.
 define('MC_BOOTSTRAP_VERSION', '5.3.3');
 define('MC_FONT_AWESOME_VERSION', '6.5.2');
@@ -23,7 +23,6 @@ define('MC_MAX_EDIT_BYTES', 5 * 1024 * 1024);
 define('MC_VIEW_PAGE_BYTES', 100 * 1024);
 define('MC_MAX_SEARCH_RESULTS', 500);
 define('MC_MAX_ARCHIVE_ENTRIES', 10000);
-define('MC_MAX_ARCHIVE_BYTES', 1024 * 1024 * 1024);
 
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
@@ -3033,21 +3032,28 @@ function mc_archive_entry_rel(string $entry): string {
     if ($part === '..') {
       throw new RuntimeException('The archive contains a parent-path traversal.');
     }
-    $parts[] = $part;
+    $parts[] = mc_validate_name($part);
   }
   return implode('/', $parts);
 }
 
-function mc_extract_output_path(string $base, string $entryRel, string $collision, bool $directory): ?string {
-  $path = $base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $entryRel);
-  $parent = dirname($path);
-  if (!is_dir($parent)) {
-    mc_fs('Cannot create archive directory', function () use ($parent) { return mkdir($parent, 0775, true); });
+function mc_extract_output_path(string $base, string $entryRel, string $collision, bool $directory, string $archive): ?string {
+  // Resolve existing ancestors before creating anything, including through symlinks.
+  $parts = explode('/', $entryRel);
+  $leaf = array_pop($parts);
+  $parent = $base;
+  foreach ($parts as $part) {
+    $next = $parent . DIRECTORY_SEPARATOR . $part;
+    if (!file_exists($next) && !is_link($next)) {
+      mc_fs('Cannot create archive directory', function () use ($next) { return mkdir($next, 0775); });
+    }
+    $real = realpath($next);
+    if ($real === false || !is_dir($real) || !mc_is_within_root($real)) {
+      throw new RuntimeException('Archive output escaped the allowed root or has an invalid parent.');
+    }
+    $parent = $real;
   }
-  $parentReal = realpath($parent);
-  if ($parentReal === false || !mc_is_within_root($parentReal)) {
-    throw new RuntimeException('Archive output escaped the allowed root.');
-  }
+  $path = $parent . DIRECTORY_SEPARATOR . $leaf;
   if ($directory) {
     if (file_exists($path) || is_link($path)) {
       if (is_dir($path) && !is_link($path)) {
@@ -3056,6 +3062,7 @@ function mc_extract_output_path(string $base, string $entryRel, string $collisio
       if ($collision !== 'overwrite') {
         throw new RuntimeException('An archive directory conflicts with an existing non-directory: ' . $entryRel);
       }
+      if ($path === $archive) throw new RuntimeException('Cannot overwrite the source archive.');
       mc_delete_node($path);
     }
     if (!is_dir($path)) {
@@ -3063,7 +3070,56 @@ function mc_extract_output_path(string $base, string $entryRel, string $collisio
     }
     return $path;
   }
-  return mc_prepare_collision($path, $collision);
+  if (!file_exists($path) && !is_link($path)) return $path;
+  if ($collision === 'skip') return null;
+  if ($collision === 'rename') return mc_unique_path($path);
+  if ($collision === 'overwrite') {
+    if (mc_is_protected($path, true)) {
+      throw new RuntimeException('A protected application file cannot be overwritten.');
+    }
+    // Keep the original until the complete replacement has been written.
+    return $path;
+  }
+  throw new RuntimeException('Invalid collision option.');
+}
+
+// Stream directly to a temporary file on the destination filesystem. The archive
+// size is unrestricted by WebCommander; the server and actual available space
+// determine whether extraction can finish.
+function mc_extract_stream($input, string $output, int $expected, string $entryRel, string $archive): void {
+  $temp = null;
+  $out = null;
+  try {
+    if ($expected < 0) throw new RuntimeException('Invalid archive entry size: ' . $entryRel);
+    if (mc_is_protected($output, true) || $output === $archive ||
+        (is_dir($output) && !is_link($output) && strpos($archive, $output . DIRECTORY_SEPARATOR) === 0)) {
+      throw new RuntimeException('Cannot overwrite the application or source archive: ' . $entryRel);
+    }
+    $free = disk_free_space(dirname($output));
+    if ($free !== false && $expected > $free) {
+      throw new RuntimeException('Not enough free disk space to extract: ' . $entryRel);
+    }
+    $candidate = dirname($output) . DIRECTORY_SEPARATOR . '.webcommander-extract-' . bin2hex(random_bytes(16));
+    $out = mc_fs('Cannot create temporary extraction file', function () use ($candidate) { return fopen($candidate, 'xb'); });
+    $temp = $candidate;
+    $copied = mc_fs('Cannot extract ' . $entryRel, function () use ($input, $out) { return stream_copy_to_stream($input, $out); });
+    if ($copied !== $expected) {
+      throw new RuntimeException('Incomplete archive entry (expected ' . $expected . ' bytes, wrote ' . $copied . '): ' . $entryRel);
+    }
+    mc_fs('Cannot flush extracted file', function () use ($out) { return fflush($out); });
+    $closed = fclose($out);
+    $out = null;
+    if (!$closed) throw new RuntimeException('Cannot close extracted file: ' . $entryRel);
+    // Rename replaces regular files atomically on the same filesystem. Only
+    // non-file conflicts need explicit deletion after a successful extraction.
+    if (is_link($output) || is_dir($output)) mc_delete_node($output);
+    mc_fs('Cannot install extracted file', function () use ($temp, $output) { return rename($temp, $output); });
+    $temp = null;
+  } finally {
+    if (is_resource($out)) fclose($out);
+    if (is_resource($input)) fclose($input);
+    if ($temp !== null) mc_try_fs(function () use ($temp) { return unlink($temp); });
+  }
 }
 
 function mc_extract_zip(string $archive, string $destination, string $collision): int {
@@ -3074,59 +3130,39 @@ function mc_extract_zip(string $archive, string $destination, string $collision)
   if ($zip->open($archive) !== true) {
     throw new RuntimeException('Cannot open the ZIP archive.');
   }
-  $count = $zip->numFiles;
-  if ($count > MC_MAX_ARCHIVE_ENTRIES) {
-    $zip->close();
-    throw new RuntimeException('The archive contains too many entries.');
-  }
-  $total = 0;
-  for ($i = 0; $i < $count; $i++) {
-    $stat = $zip->statIndex($i);
-    if (!is_array($stat)) {
-      continue;
-    }
-    $total += (int)($stat['size'] ?? 0);
-    if ($total > MC_MAX_ARCHIVE_BYTES) {
-      $zip->close();
-      throw new RuntimeException('The uncompressed archive is too large.');
-    }
-    mc_archive_entry_rel((string)$stat['name']);
-  }
-  $written = 0;
   try {
+    $count = $zip->numFiles;
+    if ($count > MC_MAX_ARCHIVE_ENTRIES) {
+      throw new RuntimeException('The archive contains too many entries.');
+    }
+    // Validate all names before writing any files, but do not total or cap bytes.
     for ($i = 0; $i < $count; $i++) {
       $stat = $zip->statIndex($i);
-      if (!is_array($stat)) {
-        continue;
+      if (!is_array($stat) || !isset($stat['name'], $stat['size'])) {
+        throw new RuntimeException('Cannot read ZIP archive metadata.');
       }
+      mc_archive_entry_rel((string)$stat['name']);
+    }
+    $written = 0;
+    for ($i = 0; $i < $count; $i++) {
+      $stat = $zip->statIndex($i);
+      if (!is_array($stat)) throw new RuntimeException('Cannot read ZIP archive metadata.');
       $name = (string)$stat['name'];
       $entryRel = mc_archive_entry_rel($name);
-      if ($entryRel === '') {
-        continue;
-      }
+      if ($entryRel === '') continue;
       $isDir = substr($name, -1) === '/';
-      $output = mc_extract_output_path($destination, $entryRel, $collision, $isDir);
-      if ($isDir || $output === null) {
-        continue;
-      }
-      $input = $zip->getStream($name);
-      if ($input === false) {
-        throw new RuntimeException('Cannot read archive entry: ' . $name);
-      }
-      $out = fopen($output, 'wb');
-      if ($out === false) {
-        fclose($input);
-        throw new RuntimeException('Cannot write extracted file: ' . $entryRel);
-      }
-      stream_copy_to_stream($input, $out);
-      fclose($input);
-      fclose($out);
+      $output = mc_extract_output_path($destination, $entryRel, $collision, $isDir, $archive);
+      if ($isDir || $output === null) continue;
+      // Index-based streams are available in newer PHP; preserve 7.4 compatibility.
+      $input = method_exists($zip, 'getStreamIndex') ? $zip->getStreamIndex($i) : $zip->getStream($name);
+      if ($input === false) throw new RuntimeException('Cannot read archive entry: ' . $name);
+      mc_extract_stream($input, $output, (int)$stat['size'], $entryRel, $archive);
       $written++;
     }
+    return $written;
   } finally {
     $zip->close();
   }
-  return $written;
 }
 
 function mc_extract_tar(string $archive, string $destination, string $collision): int {
@@ -3137,7 +3173,6 @@ function mc_extract_tar(string $archive, string $destination, string $collision)
   $iterator = new RecursiveIteratorIterator($tar, RecursiveIteratorIterator::SELF_FIRST);
   $written = 0;
   $entries = 0;
-  $total = 0;
   $prefix = 'phar://' . str_replace('\\', '/', $archive) . '/';
   foreach ($iterator as $file) {
     $entries++;
@@ -3151,26 +3186,14 @@ function mc_extract_tar(string $archive, string $destination, string $collision)
       continue;
     }
     $isDir = $file->isDir();
-    if (!$isDir) {
-      $total += (int)$file->getSize();
-      if ($total > MC_MAX_ARCHIVE_BYTES) {
-        throw new RuntimeException('The uncompressed archive is too large.');
-      }
-    }
-    $output = mc_extract_output_path($destination, $entryRel, $collision, $isDir);
+    $output = mc_extract_output_path($destination, $entryRel, $collision, $isDir, $archive);
     if ($isDir || $output === null) {
       continue;
     }
+    $expected = $file->getSize();
     $input = fopen((string)$file->getPathName(), 'rb');
-    $out = fopen($output, 'wb');
-    if ($input === false || $out === false) {
-      if (is_resource($input)) fclose($input);
-      if (is_resource($out)) fclose($out);
-      throw new RuntimeException('Cannot extract: ' . $entryRel);
-    }
-    stream_copy_to_stream($input, $out);
-    fclose($input);
-    fclose($out);
+    if ($input === false) throw new RuntimeException('Cannot read archive entry: ' . $entryRel);
+    mc_extract_stream($input, $output, $expected, $entryRel, $archive);
     $written++;
   }
   return $written;
@@ -3770,6 +3793,11 @@ if ($authenticated && $action !== '') {
         throw new RuntimeException('Invalid archive or destination.');
       }
       $collision = (string)($data['collision'] ?? 'rename');
+      if (!in_array($collision, ['skip', 'rename', 'overwrite'], true)) {
+        throw new RuntimeException('Invalid collision option.');
+      }
+      // This authenticated operation can legitimately take minutes or hours.
+      if (function_exists('set_time_limit')) set_time_limit(0);
       $lower = strtolower($archive);
       if (substr($lower, -4) === '.zip') {
         $count = mc_extract_zip($archive, $destination, $collision);

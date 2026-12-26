@@ -62,3 +62,19 @@ Tests use disposable copies of the compiled file, including its binary trailer.
 Asset tests cover every font/CSS/JS payload, exact GZIP transmission, identity
 fallback, encoding quality, ETags/304, HEAD, server output-compression settings,
 unknown versions/paths, authentication separation, corruption and truncation.
+
+### Archive extraction
+
+ZIP extraction uses PHP's ZipArchive (libzip), not an external unzip command.
+Version 1.13 removes the previous 1 GiB uncompressed byte limit from ZIP,
+TAR and compressed TAR extraction. Output is streamed to the destination
+filesystem, checked against the entry size and installed only after a
+successful write. Large archives need sufficient destination disk space
+(including space for a replacement while the old file still exists), a
+64-bit PHP build for multi-gigabyte entries, and suitable host/proxy timeouts.
+The independent 10,000-entry safety limit remains in force.
+
+Run `php tests/archive_extraction.php` for authenticated extraction,
+collision, corruption and path-confinement regression tests. Run
+`php tests/archive_extraction.php webcommander.php --large` for real
+multi-gigabyte fixtures; use TMPDIR on a filesystem with at least 7 GiB free.

@@ -925,12 +925,199 @@ function codeLanguage(path, content = '') {
   return info && Object.prototype.hasOwnProperty.call(CodeMirror.modes, info.mode) ? {name:info.name, mime:info.mime || info.mimes[0]} : {name:'Plain text', mime:'text/plain'};
 }
 
-function codeToolsHtml(path, content, editing = false) {
-  const language = codeLanguage(path, content);
-  return `<div class="wc-code-tools"><label>Syntax <select class="wc-select" data-code-language aria-label="Syntax language"><option value="auto">Auto (${escapeHtml(language.name)})</option><option value="text/plain">Plain text</option>${CODE_LANGUAGES.map(info => `<option value="${escapeHtml(info.mime)}">${escapeHtml(info.name)}</option>`).join('')}</select></label><label class="wc-check"><input type="checkbox" data-code-wrap ${matchMedia('(max-width: 720px)').matches ? 'checked' : ''}> Wrap lines</label>${editing ? '<span class="wc-result-note">Tab indents · Ctrl/Cmd+Enter saves · Esc cancels</span>' : ''}</div>`;
+function codeSearchPattern(query, matchCase) {
+  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), matchCase ? 'gu' : 'giu');
 }
 
-function createCodeMirror(host, tools, path, content, editing = false) {
+// Scan once, without storing every occurrence (a large file may contain millions).
+function codeSearchRange(text, query, matchCase, anchor, reverse = false) {
+  if (!query) return {count:0, direct:null, wrap:null};
+  const pattern = codeSearchPattern(query, matchCase);
+  let count = 0, first = null, last = null, direct = null, hit;
+  while ((hit = pattern.exec(text)) !== null) {
+    const match = {start:hit.index, end:hit.index + hit[0].length, number:++count};
+    if (!first) first = match;
+    last = match;
+    if (reverse ? match.end <= anchor : match.start >= anchor) {
+      if (reverse || !direct) direct = match;
+    }
+  }
+  return {count, direct, wrap:reverse ? last : first};
+}
+
+let activeCodeFinder = null;
+
+function installCodeFinder(editor, tools, editing, options = {}) {
+  const panel = $('[data-code-find-panel]', tools);
+  const query = $('[data-code-find-query]', panel);
+  const matchCase = $('[data-code-find-case]', panel);
+  const replacement = $('[data-code-replace-value]', panel);
+  const status = $('[data-code-find-status]', panel);
+  const next = $('[data-code-find-next]', panel);
+  const previous = $('[data-code-find-previous]', panel);
+  let generation = 0;
+  let scanning = false;
+  let changing = false;
+  const isOpen = () => dialog.open && tools.isConnected && !panel.hidden;
+  const scope = () => options.scope ? options.scope() : 'file';
+  const report = text => { status.textContent = text; };
+  const settings = () => ({query:query.value, matchCase:matchCase.checked});
+  const current = (token) => isOpen() && generation === token;
+  const setScanning = flag => { scanning = flag; next.disabled = previous.disabled = flag; };
+  const selectMatch = match => {
+    editor.setSelection(editor.posFromIndex(match.start), editor.posFromIndex(match.end));
+    editor.scrollIntoView({from:editor.posFromIndex(match.start), to:editor.posFromIndex(match.end)}, 40);
+  };
+  const reportMatch = (match, count, wrapped = false) => {
+    report(match ? `${match.number} of ${count} match${count === 1 ? '' : 'es'} · ${scope()}${wrapped ? ' · Wrapped' : ''}` :
+      `No matches in ${scope()}`);
+  };
+  const atSelection = () => editor.listSelections().length === 1 &&
+    editor.somethingSelected() && !!query.value && (() => {
+      const found = codeSearchRange(editor.getSelection(), query.value, matchCase.checked, 0);
+      return found.direct && found.direct.start === 0 && found.direct.end === editor.getSelection().length;
+    })();
+  const previewQuery = () => {
+    ++generation; // Cancel an in-flight paginated search on query/case change.
+    if (!query.value) { report('Enter text to find.'); return; }
+    const anchor = editor.indexFromPos(editor.getCursor('from'));
+    const result = codeSearchRange(editor.getValue(), query.value, matchCase.checked, anchor);
+    const match = result.direct || result.wrap;
+    if (match) selectMatch(match);
+    reportMatch(match, result.count, !result.direct && !!match);
+    if (options.otherPages && scope() !== 'file') status.textContent += ' · Next/Previous searches other pages (not split matches).';
+  };
+  const find = async (reverse = false) => {
+    if (!isOpen() || scanning || options.isLoading?.()) return;
+    if (!query.value) { query.focus(); report('Enter text to find.'); return; }
+    const token = ++generation;
+    const term = settings();
+    const anchor = editor.indexFromPos(editor.getCursor(reverse ? 'from' : 'to'));
+    const result = codeSearchRange(editor.getValue(), term.query, term.matchCase, anchor, reverse);
+    if (result.direct) { selectMatch(result.direct); reportMatch(result.direct, result.count); return; }
+    let other = null;
+    if (options.otherPages) {
+      setScanning(true);
+      try {
+        other = await options.otherPages(term, reverse, () => current(token), report);
+      } catch (error) {
+        if (current(token)) report(error.message);
+        return;
+      } finally { setScanning(false); }
+      if (!current(token)) return;
+      if (other) { selectMatch(other.match); reportMatch(other.match, other.count); return; }
+    }
+    if (result.wrap) selectMatch(result.wrap);
+    reportMatch(result.wrap, result.count, !!result.wrap);
+    if (!result.wrap && options.otherPages && scope() !== 'file') report('No matches in any searched page.');
+  };
+  const replaceOne = () => {
+    if (!editing || editor.getOption('readOnly') || !query.value) return;
+    if (!atSelection()) { find(); return; } // Never replace arbitrary selected text.
+    changing = true;
+    try { editor.replaceSelection(replacement.value, 'end', 'replace'); }
+    finally { changing = false; }
+    find();
+  };
+  const replaceAll = () => {
+    if (!editing || editor.getOption('readOnly') || !query.value) return;
+    const original = editor.getValue();
+    const {count} = codeSearchRange(original, query.value, matchCase.checked, 0);
+    // Refuse an oversized result before allocating it (or attempting to save it).
+    if (original.length + count * (replacement.value.length - query.value.length) > WC.codeViewBytes) {
+      report('Replacement would exceed the file editing limit.'); return;
+    }
+    const updated = original.replace(codeSearchPattern(query.value, matchCase.checked), () => replacement.value);
+    if (new TextEncoder().encode(updated).length > WC.codeViewBytes) {
+      report('Replacement would exceed the file editing limit.'); return;
+    }
+    if (updated !== original) {
+      changing = true;
+      try { editor.operation(() => editor.replaceRange(updated, editor.posFromIndex(0), editor.posFromIndex(original.length), 'replaceAll')); }
+      finally { changing = false; }
+    }
+    report(`${count} replacement${count === 1 ? '' : 's'} in file · Save to apply`);
+  };
+  const editToReplace = () => {
+    if (options.editToReplace) {
+      const preset = settings();
+      const selected = editor.getSelection();
+      if (!preset.query && selected && !/[\r\n]/.test(selected) && selected.length <= 1024) preset.query = selected;
+      options.editToReplace(preset);
+    }
+  };
+  const show = (replacing = false, preset = null) => {
+    if (replacing && !editing) { editToReplace(); return; }
+    const wasHidden = panel.hidden;
+    panel.hidden = false;
+    $('[data-code-find-open]', tools).setAttribute('aria-expanded', 'true');
+    if (preset) {
+      query.value = preset.query || '';
+      matchCase.checked = !!preset.matchCase;
+    } else if (wasHidden && !query.value) {
+      const selected = editor.getSelection();
+      if (selected && !/[\r\n]/.test(selected) && selected.length <= 1024) query.value = selected;
+    }
+    if (wasHidden || preset) previewQuery();
+    (replacing && query.value ? replacement : query).focus();
+    (replacing && query.value ? replacement : query).select();
+  };
+  const close = () => {
+    ++generation;
+    panel.hidden = true;
+    $('[data-code-find-open]', tools).setAttribute('aria-expanded', 'false');
+    editor.focus();
+  };
+  $('[data-code-find-open]', tools).addEventListener('click', () => show());
+  $('[data-code-replace-open]', tools).addEventListener('click', () => show(true));
+  $('[data-code-find-close]', panel).addEventListener('click', close);
+  next.addEventListener('click', () => find());
+  previous.addEventListener('click', () => find(true));
+  query.addEventListener('input', previewQuery);
+  matchCase.addEventListener('change', previewQuery);
+  if (editing) {
+    $('[data-code-replace-one]', panel).addEventListener('click', replaceOne);
+    $('[data-code-replace-all]', panel).addEventListener('click', replaceAll);
+  }
+  editor.on('change', () => { if (isOpen() && !changing && !scanning) report(query.value ? 'Press Next or Previous to find.' : 'Enter text to find.'); });
+  const finder = {
+    tools, show, close, isOpen,
+    handleKey(event) {
+      if (!tools.isConnected || !dialog.open) return;
+      const key = event.key.toLowerCase();
+      const command = (event.ctrlKey || event.metaKey) && !event.altKey;
+      const fieldEnter = event.key === 'Enter' && (event.target === query || event.target === replacement);
+      if (!(command && ['f','h'].includes(key)) && event.key !== 'F3' && !(event.key === 'Escape' && isOpen()) && !fieldEnter) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (command && key === 'f') show();
+      else if (command && key === 'h') show(true);
+      else if (event.key === 'Escape') close();
+      else if (fieldEnter && event.target === replacement) replaceOne();
+      else { if (!isOpen()) show(); else find(event.shiftKey); }
+    }
+  };
+  activeCodeFinder = finder;
+  return finder;
+}
+
+dialog.addEventListener('keydown', event => activeCodeFinder?.handleKey(event), true);
+
+function codeToolsHtml(path, content, editing = false, replaceAllowed = true) {
+  const language = codeLanguage(path, content);
+  const replaceButton = editing ? 'Replace' : 'Replace in editor…';
+  return `<div class="wc-code-tools"><label>Syntax <select class="wc-select" data-code-language aria-label="Syntax language"><option value="auto">Auto (${escapeHtml(language.name)})</option><option value="text/plain">Plain text</option>${CODE_LANGUAGES.map(info => `<option value="${escapeHtml(info.mime)}">${escapeHtml(info.name)}</option>`).join('')}</select></label><label class="wc-check"><input type="checkbox" data-code-wrap ${matchMedia('(max-width: 720px)').matches ? 'checked' : ''}> Wrap lines</label>
+    <button type="button" class="wc-btn" data-code-find-open aria-expanded="false" title="Find (Ctrl/Cmd+F)">Find</button>
+    <button type="button" class="wc-btn" data-code-replace-open ${replaceAllowed ? '' : 'disabled'} title="${replaceAllowed ? 'Replace (Ctrl/Cmd+H)' : 'This file cannot be edited'}">${replaceButton}</button>
+    ${editing ? '<span class="wc-result-note">Tab indents · Ctrl/Cmd+Enter saves · Esc cancels</span>' : ''}
+    <div class="wc-code-find-panel" data-code-find-panel hidden>
+      <div class="wc-code-find-row"><input class="wc-input" data-code-find-query aria-label="Find text" placeholder="Find text" maxlength="4096" autocomplete="off" spellcheck="false"><button class="wc-btn" type="button" data-code-find-previous title="Previous (Shift+F3)">Previous</button><button class="wc-btn" type="button" data-code-find-next title="Next (F3)">Next</button><label class="wc-check"><input type="checkbox" data-code-find-case> Match case</label><button class="wc-btn" type="button" data-code-find-close aria-label="Close search" title="Close search (Esc)">×</button></div>
+      ${editing ? '<div class="wc-code-find-row"><input class="wc-input" data-code-replace-value placeholder="Replace with" aria-label="Replace with" autocomplete="off" spellcheck="false"><button class="wc-btn" type="button" data-code-replace-one>Replace</button><button class="wc-btn" type="button" data-code-replace-all>Replace all</button></div>' : ''}
+      <span class="wc-result-note" data-code-find-status role="status" aria-live="polite">Enter text to find.</span>
+    </div></div>`;
+}
+
+function createCodeMirror(host, tools, path, content, editing = false, findOptions = {}) {
   const select = $('[data-code-language]', tools);
   const wrap = $('[data-code-wrap]', tools);
   const save = () => $('#dialogForm').requestSubmit();
@@ -947,6 +1134,7 @@ function createCodeMirror(host, tools, path, content, editing = false) {
     } : {Esc:false, Tab:false, 'Shift-Tab':false}
   };
   const editor = editing ? CodeMirror.fromTextArea(host, options) : CodeMirror(host, options);
+  editor.wcFinder = installCodeFinder(editor, tools, editing, findOptions);
   if (editing) {
     editor.on('change', () => editor.save());
     editor.focus();
@@ -970,10 +1158,46 @@ async function showTextView(item) {
     }
   }
   const tools = `<div class="wc-view-tools"><div class="wc-view-pages" id="viewPagination"><button class="wc-btn" id="viewPrevious" type="button"><i class="fa-solid fa-chevron-left"></i> Previous</button><label>Page <input class="wc-input wc-view-page" id="viewPage" type="number" min="1" step="1" required aria-label="Page number"></label><span>of <span id="viewPageCount"></span></span><button class="wc-btn" id="viewGo" type="button">Go</button><button class="wc-btn" id="viewNext" type="button">Next <i class="fa-solid fa-chevron-right"></i></button></div><span class="wc-result-note" id="viewPosition" aria-live="polite"></span><a class="wc-btn primary" href="${escapeHtml(rawUrl(item.path, true))}"><i class="fa-solid fa-download"></i> Download full file</a></div>`;
-  showContent(item.name, tools + codeToolsHtml(item.path, result.content) + '<div class="wc-viewer wc-text-viewer" id="textViewer"><div id="textViewContent"></div></div>');
+  const canReplace = item.type === 'file' && !item.protected && result.size <= WC.codeViewBytes;
+  showContent(item.name, tools + codeToolsHtml(item.path, result.content, false, canReplace) + '<div class="wc-viewer wc-text-viewer" id="textViewer"><div id="textViewContent"></div></div>');
   const viewer = $('#textViewer');
   const content = $('#textViewContent');
-  const editor = createCodeMirror(content, $('.wc-code-tools', $('#dialogBody')), item.path, result.content);
+  const findOptions = {
+    isLoading: () => loading,
+    scope: () => result.pages > 1 ? `page ${result.page} of ${result.pages}` : 'file',
+    editToReplace: preset => {
+      if (!canReplace) { toast('This file cannot be edited.', true); return; }
+      // Carry the query to the editor, but leave the file untouched until Save.
+      editPath(item.path, false, {...preset, current: () => dialog.open && viewer.isConnected});
+    },
+    otherPages: async (term, reverse, current, report) => {
+      if (result.pages <= 1 || loading) return null;
+      loading = true;
+      updateControls();
+      try {
+        const initialPage = result.page, pages = result.pages, size = result.size;
+        for (let step = 1; step < pages && current(); step++) {
+          const page = (initialPage - 1 + (reverse ? -step : step) + pages) % pages + 1;
+          report(`Searching page ${page} of ${pages}… (Esc cancels)`);
+          const response = await api('read_text_page', {path:item.path, page});
+          if (!current()) return null;
+          if (response.pages !== pages || response.size !== size || response.page !== page) throw new Error('File changed during search. Reopen it.');
+          const text = response.content.replace(/\r\n?/g, '\n');
+          const matches = codeSearchRange(text, term.query, term.matchCase, reverse ? text.length : 0, reverse);
+          if (matches.direct) {
+            result = response;
+            renderPage();
+            return {match:matches.direct, count:matches.count};
+          }
+        }
+        return null;
+      } finally {
+        loading = false;
+        updateControls();
+      }
+    }
+  };
+  const editor = createCodeMirror(content, $('.wc-code-tools', $('#dialogBody')), item.path, result.content, false, findOptions);
   const pagination = $('#viewPagination');
   const input = $('#viewPage');
   const count = $('#viewPageCount');
@@ -997,6 +1221,7 @@ async function showTextView(item) {
     input.value = result.page;
     input.max = result.pages;
     count.textContent = Number(result.pages).toLocaleString();
+    $('[data-code-find-panel]', $('#dialogBody')).title = result.pages > 1 ? 'Next and Previous search across pages; matches split across a page boundary are not included.' : 'Search the entire file.';
     position.textContent = result.size ? `Bytes ${(result.offset + 1).toLocaleString()}–${result.endOffset.toLocaleString()} of ${Number(result.size).toLocaleString()}${result.pages > 1 ? ` · ${formatBytes(result.pageBytes)} per page` : ''}` : 'Empty file';
     viewer.scrollTop = 0;
     $('#dialogBody').scrollTop = 0;
@@ -1049,10 +1274,11 @@ async function actionView(item = activePane().getSelected()[0]) {
   }
 }
 
-async function editPath(path, isNew = false) {
+async function editPath(path, isNew = false, findPreset = null) {
   try {
     let content = '';
     if (!isNew) content = (await api('read_text', {path})).content;
+    if (findPreset?.current && !findPreset.current()) return;
     const pending = showForm(`Edit: ${baseName(path)}`, [
       {type:'html', html:codeToolsHtml(path, content, true)},
       {name:'content', label:fullPathDisplay(path), type:'textarea', value:content},
@@ -1060,6 +1286,7 @@ async function editPath(path, isNew = false) {
     ], {wide:true, submitLabel:'Save'});
     const textarea = $('textarea[name="content"]', $('#dialogBody'));
     const editor = createCodeMirror(textarea, $('.wc-code-tools', $('#dialogBody')), path, content, true);
+    if (findPreset) editor.wcFinder.show(true, findPreset);
     const values = await pending;
     if (values) {
       const lineSeparator = content.match(/\r\n|\n|\r/)?.[0] || '\n';

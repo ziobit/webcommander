@@ -78,3 +78,18 @@ Run `php tests/archive_extraction.php` for authenticated extraction,
 collision, corruption and path-confinement regression tests. Run
 `php tests/archive_extraction.php webcommander.php --large` for real
 multi-gigabyte fixtures; use TMPDIR on a filesystem with at least 7 GiB free.
+
+
+### Find and replace (1.14)
+
+Use Find (Ctrl/Cmd+F) in the text viewer or editor, Next/Previous
+(F3/Shift+F3), and Match case. Search terms and replacement text are literal.
+The editor supports Replace (Ctrl/Cmd+H), Replace all, and Undo; changes are
+only written by Save, with the existing backup option. The read-only viewer's
+Replace in editor action carries the search term and match-case preference to
+the normal editor. It is disabled for protected or oversized files.
+
+For bounded paginated text previews, Next and Previous scan the remaining
+pages one at a time and wrap. Esc closes the search and stops the scan after
+the current request. Terms split across a page boundary are not matched by
+the paginated reader; the full-file editor searches across those boundaries.

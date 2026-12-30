@@ -427,6 +427,12 @@ body.wc-column-resizing, body.wc-column-resizing * { cursor: col-resize !importa
 .wc-code-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
 .wc-code-tools label { display: inline-flex; align-items: center; gap: 7px; margin: 0; }
 .wc-code-tools .wc-select { width: auto; max-width: 240px; }
+.wc-code-find-panel { flex: 1 1 100%; display: grid; gap: 7px; padding: 8px; border: 1px solid var(--wc-line); border-radius: 6px; background: var(--wc-panel-2); }
+.wc-code-find-panel[hidden] { display: none; }
+.wc-code-find-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.wc-code-find-row .wc-input { flex: 1 1 160px; width: auto; min-width: 0; }
+.wc-code-tools .wc-btn:disabled { opacity: .5; cursor: default; }
+.wc-code-find-panel .wc-result-note { min-height: 1.2em; }
 .cm-s-webcommander.CodeMirror { height: min(52vh, 560px); min-height: 180px; color: var(--wc-text); background: var(--wc-surface); font-family: var(--wc-font); font-size: var(--wc-font-size); line-height: 1.45; }
 .wc-field > .cm-s-webcommander { border: 1px solid var(--wc-line); border-radius: 6px; }
 .cm-s-webcommander .CodeMirror-gutters { background: var(--wc-panel-2); border-right: 1px solid var(--wc-line); }

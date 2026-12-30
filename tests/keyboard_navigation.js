@@ -57,6 +57,10 @@ async function main() {
     fs.writeFileSync(path.join(root, '40-code', 'multiline.js'), multilineCode);
     const largeCode = 'const value = 42;\n'.repeat(330000);
     fs.writeFileSync(path.join(root, '40-code', 'large.js'), largeCode);
+    const searchText = 'Alpha alpha ALPHA\r\nA.b A.b café CAFÉ\r\n';
+    fs.writeFileSync(path.join(root, '40-code/search-find.txt'), searchText);
+    const searchLarge = 'First needle\n' + 'x'.repeat(100 * 1024) + '\nSecond needle\n' + 'y'.repeat(100 * 1024) + '\nThird needle\n';
+    fs.writeFileSync(path.join(root, '40-code/search-pages.txt'), searchLarge);
     const largeText = 'A plain-text log entry.\n'.repeat(10000);
     fs.writeFileSync(path.join(root, '40-code', 'log.txt'), largeText);
     const windowsCode = '\uFEFF// Windows line endings\r\nconst count = 42;\r\n';
@@ -463,6 +467,7 @@ async function main() {
         const editor = await openCode(name);
         assert.equal(await editor.evaluate(element => element.CodeMirror.getValue()), content.slice(0, 100 * 1024));
         assert.equal(await page.locator('#viewPagination').getAttribute('hidden'), null);
+        if (name === 'large.js') assert.equal(await page.locator('[data-code-replace-open]').isDisabled(), true);
         await page.locator('#viewNext').click();
         await page.waitForFunction(() => document.querySelector('#viewPage').value === '2' && document.querySelector('#textViewer').getAttribute('aria-busy') === 'false');
         assert.equal(await editor.evaluate(element => element.CodeMirror.getValue()), content.slice(100 * 1024, 200 * 1024));
@@ -474,6 +479,62 @@ async function main() {
       assert.ok((await editor.evaluate(element => element.CodeMirror.getValue())).startsWith('{ Windows-1252: caf'));
       assert.equal(await page.locator('#viewPagination').getAttribute('hidden'), null);
       await closeCode();
+    });
+    await test('Find and Replace in editor preserve literal text, undo and explicit Save', async () => {
+      const editor = await openCode('search-find.txt', true);
+      await page.keyboard.press('ControlOrMeta+f');
+      const query = page.locator('[data-code-find-query]');
+      await query.fill('alpha');
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getSelection()), 'Alpha');
+      await page.keyboard.press('F3');
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getSelection()), 'alpha');
+      await page.keyboard.press('Shift+F3');
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getSelection()), 'Alpha');
+      await page.locator('[data-code-find-case]').check();
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getSelection()), 'alpha');
+      await page.keyboard.press('ControlOrMeta+h');
+      await query.fill('A.b');
+      await page.locator('[data-code-replace-value]').fill('$&');
+      // A selection ending in the term, but including other text, must not be replaced wholesale.
+      await editor.evaluate(e => e.CodeMirror.setSelection({line:0,ch:0}, {line:1,ch:3}));
+      await page.locator('[data-code-replace-one]').click();
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getValue()), searchText.replace(/\r\n/g, '\n'));
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getSelection()), 'A.b');
+      await page.locator('[data-code-find-previous]').click();
+      await page.locator('[data-code-replace-one]').click();
+      assert.equal(await editor.evaluate(e => e.CodeMirror.getSelection()), 'A.b');
+      await page.locator('[data-code-replace-all]').click();
+      assert.ok((await editor.evaluate(e => e.CodeMirror.getValue())).includes('$& $& café CAFÉ'));
+      assert.equal(fs.readFileSync(path.join(root, '40-code/search-find.txt'), 'utf8'), searchText);
+      await page.keyboard.press('Escape'); // closes search, not editor
+      assert.equal(await page.locator('#mainDialog').evaluate(el => el.open), true);
+      await page.keyboard.press('ControlOrMeta+z');
+      assert.ok((await editor.evaluate(e => e.CodeMirror.getValue())).includes('$& A.b'));
+      await page.keyboard.press('ControlOrMeta+Shift+z');
+      await page.keyboard.press('ControlOrMeta+Enter');
+      await dialogClosed();
+      await idle();
+      assert.equal(fs.readFileSync(path.join(root, '40-code/search-find.txt'), 'utf8'), searchText.replaceAll('A.b', () => '$&'));
+    });
+    await test('viewer finds across paginated text and sends replacement to the editor', async () => {
+      const viewer = await openCode('search-pages.txt');
+      await page.locator('[data-code-find-open]').click();
+      await page.locator('[data-code-find-query]').fill('Second needle');
+      await page.locator('[data-code-find-next]').click();
+      await page.waitForFunction(() => document.querySelector('#viewPage').value === '2' && document.querySelector('#dialogBody .CodeMirror').CodeMirror.getSelection() === 'Second needle');
+      assert.equal(await viewer.evaluate(e => e.CodeMirror.getOption('readOnly')), true);
+      await page.locator('[data-code-find-query]').fill('First needle');
+      await page.locator('[data-code-find-previous]').click();
+      await page.waitForFunction(() => document.querySelector('#viewPage').value === '1' && document.querySelector('#dialogBody .CodeMirror').CodeMirror.getSelection() === 'First needle');
+      await page.locator('[data-code-replace-open]').click();
+      await page.waitForFunction(() => document.querySelector('#dialogTitle').textContent.startsWith('Edit:') && document.querySelector('[data-code-replace-all]'));
+      assert.equal(await page.locator('[data-code-find-query]').inputValue(), 'First needle');
+      await page.locator('[data-code-replace-value]').fill('Updated');
+      await page.locator('[data-code-replace-all]').click();
+      assert.ok((await page.locator('#dialogBody .CodeMirror').evaluate(e => e.CodeMirror.getValue())).startsWith('Updated'));
+      await page.keyboard.press('Escape');
+      await closeCode();
+      assert.equal(fs.readFileSync(path.join(root, '40-code/search-pages.txt'), 'utf8'), searchLarge);
     });
     await test('editing highlights live, preserves undo, indents and saves with a backup', async () => {
       const editor = await openCode('sample.js', true);

@@ -9,7 +9,7 @@ declare(strict_types=1);
  */
 
 define('MC_ROOT', __DIR__);
-define('MC_VERSION', '1.13'); // Increment this for every published update.
+define('MC_VERSION', '1.14'); // Increment this for every published update.
 define('MC_CODEMIRROR_VERSION', '5.65.21'); // Embedded core, CSS, modes and addons; see the asset manifest below.
 define('MC_BOOTSTRAP_VERSION', '5.3.3');
 define('MC_FONT_AWESOME_VERSION', '6.5.2');
